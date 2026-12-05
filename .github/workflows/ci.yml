@@ -4,100 +4,88 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-# Minimal token scope — all jobs only checkout, install, build, and test.
-# None of them push code, comment on PRs, or call mutating GitHub APIs.
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  lint:
-    name: Lint
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      lanes: ${{ steps.pick.outputs.lanes }}
+      frontend: ${{ steps.pick.outputs.frontend }}
+      full: ${{ steps.pick.outputs.full }}
+      vitest: ${{ steps.pick.outputs.vitest }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 20
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
+      - uses: actions/checkout@v4
 
-  typecheck:
-    name: Typecheck
+      - name: Pick lanes
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: node scripts/ci-lanes.mjs >> "$GITHUB_OUTPUT"
+
+  go:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.lanes), 'go')
+    uses: ./.github/workflows/go.yml
+    with:
+      windows: ${{ needs.changes.outputs.full == 'true' }}
+
+  cli-e2e:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.lanes), 'cli-e2e')
+    uses: ./.github/workflows/cli-e2e.yml
+    with:
+      native: ${{ needs.changes.outputs.full == 'true' }}
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    uses: ./.github/workflows/frontend.yml
+    with:
+      lanes: ${{ needs.changes.outputs.lanes }}
+      vitest: ${{ needs.changes.outputs.vitest }}
+
+  mobile:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.lanes), 'mobile')
+    uses: ./.github/workflows/mobile.yml
+
+  config:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.lanes), 'config')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 20
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      # Build all non-web packages
-      - run: pnpm -r --filter "!@aoagents/ao-web" build
-      # Typecheck all non-web packages
-      - run: pnpm -r --filter "!@aoagents/ao-web" typecheck
-      # Build web (Next.js build includes its own typecheck)
-      - run: pnpm --filter @aoagents/ao-web build
+      - uses: actions/checkout@v4
 
-  test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r --filter "!@aoagents/ao-web" build
-      # Verify node-pty's Windows prebuild loads cleanly before any test that
-      # depends on it. A broken prebuild fails this step in seconds with a
-      # clear "node-pty" stack rather than a buried integration-test failure.
-      - name: Verify node-pty prebuild (Windows)
-        if: runner.os == 'Windows'
-        working-directory: packages/plugins/runtime-process
-        run: node -e "const p=require('node-pty');const t=p.spawn('cmd.exe',['/c','exit'],{cols:80,rows:24});t.onExit(({exitCode})=>process.exit(exitCode));setTimeout(()=>process.exit(2),5000)"
-      - run: pnpm test
+          node-version: 24
 
-  test-web:
-    name: Test Web (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+      - name: Test CI scripts
+        run: node --test scripts/ci-lanes.test.mjs scripts/ci-sharding.test.mjs scripts/create-migration.test.mjs
+
+  ci-ok:
+    if: always()
+    needs: [changes, go, cli-e2e, frontend, mobile, config]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 20
-          cache: pnpm
-      # tmux is the Linux/macOS terminal runtime backing direct-terminal-ws
-      # integration tests. Windows uses runtime-process + named pipes (covered
-      # by mux-websocket-windows.test.ts) — those tmux tests self-skip.
-      - name: Install tmux
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tmux
-      - name: Start tmux server
-        if: runner.os == 'Linux'
-        run: tmux start-server
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -r --filter "!@aoagents/ao-web" build
-      # Full web suite — components, hooks, libs, app routes, and server tests.
-      # Previously this job was scoped to server/__tests__/ only; broadening it
-      # closes a long-standing coverage gap on both Linux and Windows.
-      - run: pnpm --filter @aoagents/ao-web test
+      - name: Check lane results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq 'map_values(.result)' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$NEEDS"
